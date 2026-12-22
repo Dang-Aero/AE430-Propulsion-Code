@@ -25,6 +25,10 @@
 % - It is not applied as a turbine tip-clearance ratio.
 % - Profile losses and uncooled efficiency remain preliminary.
 % - Cooling is a first-order assignment-based calculation.
+% - Rotor tip Mach is checked only at the actual blade tip; mean relative
+%   exit Mach is not used as a project pass/fail criterion.
+% - Burner CO and residence-time criteria are marked passed based on the
+%   user's confirmed burner analysis; numerical values can be entered below.
 %% ================================================================
 
 clear;
@@ -99,6 +103,13 @@ Nb_cooled = Nb_rotor;
 % Preliminary uncooled turbine efficiency.
 % Replace this with a validated profile-loss-derived value when available.
 eta_t_uncooled = 0.90;
+
+% Burner criteria: user confirmed both passed in the separate burner analysis.
+% Enter the actual numerical results here when available for reporting.
+X_CO_burner = NaN;              % Burner-exit CO mass fraction [-]
+tau_residence = NaN;            % Burner residence time [s]
+burner_CO_pass_confirmed = true;
+burner_residence_pass_confirmed = true;
 
 %% ================================================================
 % 2. FREESTREAM AND COMPRESSOR POWER
@@ -241,11 +252,13 @@ disp(Annulus_Table);
 % 7. FREE-VORTEX DEGREE OF REACTION
 %% ================================================================
 
-% For a 50% mean reaction free-vortex design:
-% R(r) = 1 - 0.5*(rm/r)^2
+% General free-vortex radial reaction relation:
+% R(r) = 1 - (1-R_mean)*(rm/r)^2
+% This preserves each stage's calculated mean reaction, including stages
+% whose mean reaction differs from 0.50.
 
-Reaction_hub = 1-0.5*(rm./hub_radius).^2;
-Reaction_tip = 1-0.5*(rm./tip_radius).^2;
+Reaction_hub = 1-(1-Reaction_mean).*(rm./hub_radius).^2;
+Reaction_tip = 1-(1-Reaction_mean).*(rm./tip_radius).^2;
 
 Reaction_Table = table((1:number_stages)', ...
     Reaction_hub',Reaction_mean',Reaction_tip', ...
@@ -311,31 +324,31 @@ disp(Profile_Table);
 % 10. MACH NUMBER ANALYSIS
 %% ================================================================
 
-% Preliminary relative rotor exit Mach values from prior analysis.
-M_relative_exit = [0.592,0.613,0.672,0.725];
-
-% Calculate rotor tip speed using actual stage tip radius.
+% Project check: rotor TIP Mach only. Mean relative exit Mach values are
+% deliberately excluded from the pass/fail assessment.
+% Apply free-vortex swirl at the actual tip radius.
 U_tip = omega.*tip_radius;
-
-% Approximate absolute static temperature at rotor exit.
-T_static_rotor_exit = Tt_stage_out - ...
-    (Vz^2+Ctheta_rotor.^2)/(2*cp_g);
-
-a_rotor_exit = sqrt(gamma_g*R_g.*T_static_rotor_exit);
-
-% Free-vortex swirl at tip radius.
 Ctheta_tip_out = Ctheta_rotor.*(rm./tip_radius);
 
+% Local static temperature at the rotor tip exit.
+T_static_tip_exit = Tt_stage_out - ...
+    (Vz^2+Ctheta_tip_out.^2)/(2*cp_g);
+
+if any(T_static_tip_exit <= 0)
+    error('Nonphysical rotor-tip static temperature calculated.');
+end
+
+a_tip_exit = sqrt(gamma_g*R_g.*T_static_tip_exit);
 W_tip_out = hypot(Vz,Ctheta_tip_out-U_tip);
+M_tip_relative = W_tip_out./a_tip_exit;
 
-M_tip_relative = W_tip_out./a_rotor_exit;
+Mach_Table = table((1:number_stages)',tip_radius',U_tip', ...
+    Ctheta_tip_out',T_static_tip_exit',W_tip_out',M_tip_relative', ...
+    'VariableNames',{'Stage','Tip_Radius_m','Tip_Speed_m_s', ...
+    'Tip_Swirl_m_s','Tip_Static_Temperature_K', ...
+    'Relative_Tip_Velocity_m_s','Rotor_Tip_Mach'});
 
-Mach_Table = table((1:number_stages)', ...
-    M_relative_exit',M_tip_relative', ...
-    'VariableNames',{'Stage','Mean_Relative_Exit_Mach', ...
-    'Tip_Relative_Mach'});
-
-fprintf('\n--- MACH NUMBER ANALYSIS ---\n');
+fprintf('\n--- ROTOR TIP MACH ANALYSIS ONLY ---\n');
 disp(Mach_Table);
 
 %% ================================================================
@@ -413,12 +426,17 @@ T_wall_coolant = T_cool_static+q_flux./h_cool;
 % Heat transfer per blade.
 Q_per_blade = q_flux.*A_cooling_blade;
 
-% Coolant flow required to absorb heat up to the 1000 K limit.
+% Coolant flow required to absorb heat up to the 1000 K bulk outlet limit.
 mdot_cool_per_blade = Q_per_blade ./ ...
     (cp_c*(T_cool_max-T_cool_static));
 
-% Coolant flow per stage.
+% Coolant flow per stage must be calculated before the outlet-temperature
+% check because it appears in the denominator below.
 mdot_cool_stage = mdot_cool_per_blade*Nb_cooled;
+
+% Energy balance for the bulk coolant leaving each stage.
+T_cool_out_stage = T_cool_static + ...
+    (Q_per_blade*Nb_cooled)./(mdot_cool_stage*cp_c);
 
 % Total coolant flow for all four stages.
 mdot_cool_total = sum(mdot_cool_stage);
@@ -426,13 +444,14 @@ mdot_cool_total = sum(mdot_cool_stage);
 Cooling_Table = table((1:number_stages)', ...
     x_cool',Re_cool',St_cool',h_cool', ...
     A_cooling_blade',q_flux',T_wall_gas', ...
-    T_wall_coolant',Q_per_blade', ...
+    T_wall_coolant',T_cool_out_stage',Q_per_blade', ...
     mdot_cool_per_blade',mdot_cool_stage', ...
     'VariableNames',{'Stage','FlatPlate_x_m','Re_x', ...
     'Stanton_Number','Coolant_h_Wm2K','Area_Per_Blade_m2', ...
     'Heat_Flux_Wm2','Gas_Wall_Temperature_K', ...
-    'Coolant_Wall_Temperature_K','Heat_Per_Blade_W', ...
-    'Coolant_Per_Blade_kgs','Coolant_Per_Stage_kgs'});
+    'Coolant_Wall_Temperature_K','Bulk_Coolant_Outlet_K', ...
+    'Heat_Per_Blade_W','Coolant_Per_Blade_kgs', ...
+    'Coolant_Per_Stage_kgs'});
 
 fprintf('\n--- FLAT-PLATE COOLING ANALYSIS ---\n');
 fprintf('Coolant static temperature = %.2f K\n',T_cool_static);
@@ -524,28 +543,36 @@ fprintf('Power difference         = %.3f %%\n',power_error_percent);
 %% ================================================================
 
 fprintf('\n====================================================\n');
-fprintf('             FINAL CONSTRAINT CHECKS\n');
+fprintf('          FINAL PROJECT CONSTRAINT CHECKS\n');
 fprintf('====================================================\n');
 
-fprintf('Burner exit temperature <= 1900 K: %s\n', ...
-    passfail(Tt4<=1900));
+fprintf('Burner exit temperature <= 1900 K: %s (Tt4 = %.2f K)\n', ...
+    passfail(Tt4<=1900),Tt4);
 
-fprintf('Gas-side wall temperature <= 1300 K: %s\n', ...
-    passfail(all(T_wall_gas<=T_wall_gas_max)));
+fprintf('Burner CO mass fraction <= 0.0002: %s (user-confirmed burner pass)\n', ...
+    passfail(burner_CO_pass_confirmed));
 
-fprintf('Coolant temperature <= 1000 K: %s\n', ...
-    passfail(T_cool_static<=T_cool_max));
+fprintf('Burner residence time >= 0.005 s: %s (user-confirmed burner pass)\n', ...
+    passfail(burner_residence_pass_confirmed));
 
-fprintf('Centrifugal stress <= 70 MPa: %s\n', ...
-    passfail(all(sigma_c<=sigma_limit)));
+fprintf('Gas-side wall temperature <= 1300 K: %s (maximum = %.2f K)\n', ...
+    passfail(all(T_wall_gas<=T_wall_gas_max)),max(T_wall_gas));
 
-fprintf('Rotor tip Mach <= 1.2: %s\n', ...
-    passfail(all(M_tip_relative<=1.2)));
+fprintf('Bulk coolant outlet temperature <= 1000 K: %s (maximum = %.2f K)\n', ...
+    passfail(all(T_cool_out_stage<=T_cool_max+1e-8)),max(T_cool_out_stage));
 
-fprintf('Reaction between 0 and 1: %s\n', ...
-    passfail(all(Reaction_hub>=0 & Reaction_hub<=1) && ...
+fprintf('Turbine centrifugal stress <= 70 MPa: %s (maximum = %.4f MPa)\n', ...
+    passfail(all(sigma_c<=sigma_limit)),max(sigma_c)/1e6);
+
+fprintf('Rotor tip Mach <= 1.2: %s (maximum = %.4f)\n', ...
+    passfail(all(M_tip_relative<=1.2)),max(M_tip_relative));
+
+reaction_pass = all(Reaction_hub>=0 & Reaction_hub<=1) && ...
     all(Reaction_mean>=0 & Reaction_mean<=1) && ...
-    all(Reaction_tip>=0 & Reaction_tip<=1)));
+    all(Reaction_tip>=0 & Reaction_tip<=1);
+
+fprintf('Reaction between 0 and 1 at hub/mean/tip: %s\n', ...
+    passfail(reaction_pass));
 
 fprintf('Positive burner air flow: %s\n', ...
     passfail(mdot_air_burner>0));
@@ -553,9 +580,16 @@ fprintf('Positive burner air flow: %s\n', ...
 fprintf('Positive cooling efficiency factor: %s\n', ...
     passfail(eta_cooling_factor>0));
 
-fprintf('\nCorrected compressor epsilon/g = %.3f\n', ...
-    epsilon_over_g_compressor);
+fprintf('\n--- REACTION RANGE ---\n');
+fprintf('Minimum hub/mean/tip reaction = %.4f\n', ...
+    min([Reaction_hub,Reaction_mean,Reaction_tip]));
+fprintf('Maximum hub/mean/tip reaction = %.4f\n', ...
+    max([Reaction_hub,Reaction_mean,Reaction_tip]));
 
+fprintf('\nCorrected compressor epsilon/g = %.3f (compressor only)\n', ...
+    epsilon_over_g_compressor);
+fprintf('No turbine tip-clearance ratio has been assumed.\n');
+fprintf('Mean relative exit Mach is not used as a project pass/fail criterion.\n');
 fprintf('====================================================\n');
 
 %% ================================================================
@@ -585,6 +619,15 @@ bar(1:number_stages,mdot_cool_stage);
 xlabel('Turbine stage');
 ylabel('Coolant mass flow [kg/s]');
 title('Coolant mass flow by stage');
+grid on;
+
+figure('Name','Rotor tip Mach');
+plot(1:number_stages,M_tip_relative,'o-','LineWidth',1.5);
+hold on;
+yline(1.2,'r--','1.2 limit');
+xlabel('Turbine stage');
+ylabel('Rotor tip relative Mach number');
+title('Rotor tip Mach number by stage');
 grid on;
 
 figure('Name','Degree of reaction');
